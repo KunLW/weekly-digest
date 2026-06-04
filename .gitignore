@@ -1,0 +1,12 @@
+config.local.json
+state/
+launchd/*.log
+launchd/*.out.log
+launchd/*.err.log
+config.local.json.*
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+logs/
+*.bak-*
