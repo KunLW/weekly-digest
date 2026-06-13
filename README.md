@@ -4,22 +4,21 @@ This workspace contains a local automation for generating and emailing a Monday-
 
 ## Files
 
-- `SKILL.md`: workflow specification and content rules.
+- `AGENT_RULE.md`: workflow specification and content rules.
 - `weekly_arxiv_digest.py`: fetches arXiv papers, ranks them, summarizes them with an AI API when available, renders the HTML email, and sends it through SMTP.
-- `run_weekly_arxiv_digest.sh`: convenience wrapper for local runs and `launchd`.
+- `run_weekly_arxiv_digest.sh`: convenience wrapper for local runs and ECS cron.
 - `config.example.json`: sample local configuration.
-- `launchd/com.kunleonwu.weekly-arxiv-digest.plist`: macOS scheduler entry for Monday at 9:00 AM.
+- `install_ecs_cron.sh`: Linux/ECS cron installer for weekly delivery.
 
 ## Setup
 
 1. Copy `config.example.json` to `config.local.json` and fill in your SMTP credentials and AI API key.
 2. Test the generator locally with `./run_weekly_arxiv_digest.sh --dry-run --output-html output.html`.
-3. Install the scheduler with `./install_launchd.sh`.
-4. To remove it later, run `./uninstall_launchd.sh`.
+3. Use `./run_weekly_arxiv_digest.sh --force-send` only when you intentionally want to resend a digest for an ISO week that already has a sent marker.
 
 ## ECS Deployment (Linux)
 
-If you want this to run on ECS (without macOS `launchd`), use cron:
+If you want this to run on ECS, use cron:
 
 1. Upload project to ECS, then `cd` into the project directory.
 2. Prepare `config.local.json` (or let installer create it from template).
@@ -45,16 +44,17 @@ Use dry-run mode to test without sending:
 If you want to bypass all AI calls for troubleshooting, run:
 `./run_weekly_arxiv_digest.sh --disable-ai`
 
+If no papers are selected, dry-run mode still renders a preview, but real send mode skips SMTP delivery.
+
 You can provide the AI key via environment variables as well. The runner checks `DASHSCOPE_API_KEY` first for DashScope-compatible models, then `CLAUDE_API_KEY`, and finally `OPENAI_API_KEY` for backward compatibility.
 The default AI base URL is `https://dashscope.aliyuncs.com/compatible-mode/v1`, and you can override it with `ai_api_base` in `config.local.json`.
 
 ## Notes
 
 - The script uses arXiv's API for recent-paper discovery and relies on AI or deterministic fallback summaries for the digest content.
-- Candidate selection now uses a two-stage pipeline: keyword scoring trims to at most `max_keyword_candidates` (default 50), then AI picks the most relevant `max_papers` (default 10).
+- Candidate selection uses a two-stage pipeline: keyword scoring trims to at most `max_keyword_candidates` (default 50), then AI can score and pick the most relevant `max_papers` (default 10). The email shows both keyword score and AI score (`N/A` when AI scoring is unavailable).
 - Author metadata now appends primary institution labels after the author list when affiliations are available (for example `(MIT/Harvard)`).
 - If the AI API is unavailable, the script falls back to deterministic summaries so the workflow still runs.
-- The runner keeps a local weekly marker in `state/` so it does not send duplicate digests for the same ISO week.
+- The runner keeps a local weekly marker in `state/sent_iso_week.json` so it does not send duplicate real emails for the same ISO week. Use `--force-send` to bypass this guard for a manual resend.
 - For slower AI endpoints (for example Qwen-compatible services), tune `ai_timeout_seconds`, `ai_max_retries`, `ai_retry_backoff_seconds`, and `ai_batch_size` in `config.local.json`.
-- `launchd` jobs do not automatically inherit your interactive shell variables. If you rely on `DASHSCOPE_API_KEY` or `CLAUDE_API_KEY`, also set it for LaunchAgents (for example via `launchctl setenv`).
 - `test_send_digest.py` appends one JSON record per run to `state/test_runs.jsonl`, including duration, send status, AI warning counts, and basic AI parameters.

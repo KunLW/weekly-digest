@@ -63,6 +63,8 @@ class Paper:
     pdf_link: str
     affiliations: list[str]
     score: float = 0.0
+    ai_score: float | None = None
+    ai_selection_reason: str = ""
 
 
 @dataclass
@@ -84,11 +86,52 @@ def state_dir() -> Path:
     return repo_root() / "state"
 
 
+def sent_marker_path() -> Path:
+    return state_dir() / "sent_iso_week.json"
+
+
 def load_json_file(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     with path.open("r", encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def current_iso_week(now: dt.datetime | None = None) -> tuple[int, int]:
+    current = now or dt.datetime.now(dt.timezone.utc)
+    iso_year, iso_week, _ = current.isocalendar()
+    return iso_year, iso_week
+
+
+def load_sent_marker(path: Path | None = None) -> dict[str, Any]:
+    return load_json_file(path or sent_marker_path())
+
+
+def digest_already_sent(config: dict[str, Any], path: Path | None = None) -> bool:
+    marker = load_sent_marker(path)
+    if not marker:
+        return False
+    iso_year, iso_week = current_iso_week()
+    return (
+        marker.get("iso_year") == iso_year
+        and marker.get("iso_week") == iso_week
+        and marker.get("recipient_email") == config.get("recipient_email")
+    )
+
+
+def write_sent_marker(config: dict[str, Any], subject: str, papers: list[Paper], path: Path | None = None) -> None:
+    iso_year, iso_week = current_iso_week()
+    marker_path = path or sent_marker_path()
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    marker = {
+        "iso_year": iso_year,
+        "iso_week": iso_week,
+        "sent_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "subject": subject,
+        "recipient_email": config.get("recipient_email", ""),
+        "arxiv_ids": [paper.arxiv_id for paper in papers],
+    }
+    marker_path.write_text(json.dumps(marker, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def first_nonempty_env(*names: str) -> str:
@@ -271,17 +314,35 @@ def fetch_recent_papers(
 ) -> list[Paper]:
     papers_by_id: dict[str, Paper] = {}
     for category in categories:
-        for paper in fetch_recent_papers_from_rss(category, max_candidates_per_category, days_back, arxiv_min_interval_seconds):
+        for paper in fetch_recent_papers_from_rss(
+            category,
+            max_candidates_per_category,
+            days_back,
+            arxiv_min_interval_seconds,
+            arxiv_retry_backoff_seconds,
+        ):
             existing = papers_by_id.get(paper.arxiv_id)
             if existing is None or parse_iso_datetime(paper.published) > parse_iso_datetime(existing.published):
                 papers_by_id[paper.arxiv_id] = paper
     return list(papers_by_id.values())
 
-def fetch_recent_papers_from_rss(category: str, max_candidates: int, days_back: int, arxiv_min_interval_seconds: float = 4) -> list[Paper]:
+def fetch_recent_papers_from_rss(
+    category: str,
+    max_candidates: int,
+    days_back: int,
+    arxiv_min_interval_seconds: float = 4,
+    arxiv_retry_backoff_seconds: int = 90,
+) -> list[Paper]:
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days_back)
     url = f"https://rss.arxiv.org/rss/{urllib.parse.quote(category)}"
     try:
-        xml_text = http_get(url, timeout=45, max_retries=1, backoff_seconds=30, min_interval_seconds=arxiv_min_interval_seconds)
+        xml_text = http_get(
+            url,
+            timeout=45,
+            max_retries=1,
+            backoff_seconds=arxiv_retry_backoff_seconds,
+            min_interval_seconds=arxiv_min_interval_seconds,
+        )
         root = ET.fromstring(xml_text)
     except Exception as exc:
         print(f"Warning: failed to fetch arXiv RSS category {category}: {exc}", file=sys.stderr)
@@ -384,7 +445,7 @@ def select_keyword_candidates(ranked_papers: list[Paper], max_keyword_candidates
     return pool[:max_candidates]
 
 
-def build_ai_selection_prompt(papers: list[Paper], target_count: int) -> str:
+def build_ai_selection_prompt(config: dict[str, Any], papers: list[Paper], target_count: int) -> str:
     paper_blocks = []
     for index, paper in enumerate(papers, start=1):
         abstract_preview = paper.abstract[:700].strip()
@@ -393,6 +454,7 @@ def build_ai_selection_prompt(papers: list[Paper], target_count: int) -> str:
                 f"""
                 [{index}]
                 Title: {paper.title}
+                Keyword score: {paper.score:.2f}
                 Abstract: {abstract_preview}
                 """
             ).strip()
@@ -404,20 +466,48 @@ def build_ai_selection_prompt(papers: list[Paper], target_count: int) -> str:
         You are selecting papers for a weekly digest on quantum many-body physics, quantum information, quantum simulation, and quantum computing.
 
         Choose the {target_count} most relevant and impactful papers from candidates.
-                Return STRICT JSON only with this schema:
+        Return STRICT JSON only with this schema:
         {{
-                    "selected_indices": [1, 2]
+          "selected": [
+            {{"index": 1, "ai_score": 8.7, "reason": "One sentence explaining why this paper was selected."}}
+          ]
         }}
 
         Selection priorities:
         - relevance to target themes
         - technical novelty and scientific impact
         - preference for recent papers with concrete advances
+        Score each selected paper from 0 to 10, where 10 is strongest relevance and impact.
+        Keep each reason to one sentence.
+        Configured categories: {", ".join(str(category) for category in config.get("categories", []))}
+        Configured keywords: {", ".join(str(keyword) for keyword in config.get("keywords", []))}
 
         Candidate papers:
         {joined_blocks}
         """
     ).strip()
+
+
+def parse_float(value: Any) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed < 0:
+        return 0.0
+    if parsed > 10:
+        return 10.0
+    return parsed
+
+
+def first_sentence(value: str) -> str:
+    text = clean_text(value)
+    if not text:
+        return ""
+    match = re.search(r"(.+?[.!?])(?:\s|$)", text)
+    if match:
+        return match.group(1).strip()
+    return text
 
 
 def select_top_papers_with_ai(config: dict[str, Any], papers: list[Paper], top_n: int) -> list[Paper]:
@@ -428,7 +518,7 @@ def select_top_papers_with_ai(config: dict[str, Any], papers: list[Paper], top_n
     if not resolve_ai_api_key(config):
         return papers[:target_count]
 
-    prompt = build_ai_selection_prompt(papers, target_count)
+    prompt = build_ai_selection_prompt(config, papers, target_count)
     raw = call_ai_model(config, prompt, batch_label=" [selection]")
     if not raw:
         return papers[:target_count]
@@ -437,20 +527,36 @@ def select_top_papers_with_ai(config: dict[str, Any], papers: list[Paper], top_n
     if not parsed:
         return papers[:target_count]
 
-    raw_indices = parsed.get("selected_indices", [])
-    if not isinstance(raw_indices, list):
-        return papers[:target_count]
-
     selected_ids: list[str] = []
-    for value in raw_indices:
-        try:
-            index = int(value)
-        except (TypeError, ValueError):
-            continue
-        if 1 <= index <= len(papers):
-            arxiv_id = papers[index - 1].arxiv_id
-            if arxiv_id not in selected_ids:
-                selected_ids.append(arxiv_id)
+    raw_selected = parsed.get("selected")
+    if isinstance(raw_selected, list):
+        for item in raw_selected:
+            if not isinstance(item, dict):
+                continue
+            try:
+                index = int(item.get("index"))
+            except (TypeError, ValueError):
+                continue
+            if 1 <= index <= len(papers):
+                paper = papers[index - 1]
+                if paper.arxiv_id in selected_ids:
+                    continue
+                paper.ai_score = parse_float(item.get("ai_score"))
+                paper.ai_selection_reason = first_sentence(str(item.get("reason", "")))
+                selected_ids.append(paper.arxiv_id)
+    else:
+        raw_indices = parsed.get("selected_indices", [])
+        if not isinstance(raw_indices, list):
+            return papers[:target_count]
+        for value in raw_indices:
+            try:
+                index = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= index <= len(papers):
+                arxiv_id = papers[index - 1].arxiv_id
+                if arxiv_id not in selected_ids:
+                    selected_ids.append(arxiv_id)
 
     return select_papers_by_ids(papers, selected_ids, target_count)
 
@@ -792,6 +898,13 @@ def format_authors_with_institutions(authors: list[str], institution_suffix: str
     return author_text
 
 
+def selection_reason_for_email(paper: Paper, summary: Summary) -> str:
+    reason = first_sentence(paper.ai_selection_reason or summary.why_selected)
+    if reason:
+        return reason
+    return "Selected because its title, abstract, and category matched the digest scope."
+
+
 def build_email_html(config: dict[str, Any], papers: list[Paper], summaries: dict[str, Summary]) -> str:
     monday_label = dt.datetime.now().strftime("%Y-%m-%d")
     topic_pills = ["Quantum Information", "Many-Body", "Quantum Simulation", "Quantum Computing"]
@@ -805,30 +918,34 @@ def build_email_html(config: dict[str, Any], papers: list[Paper], summaries: dic
         if summary.ai_generated:
             ai_count += 1
         ai_marker = '<span style="display:inline-block;color:#64748b;font-size:12px;margin-right:4px;">⟡</span>' if summary.ai_generated else ""
+        ai_score_text = f"{paper.ai_score:.1f}/10" if paper.ai_score is not None else "N/A"
+        score_line = f"Keyword score: {paper.score:.1f} · AI score: {ai_score_text}"
+        why_selected = selection_reason_for_email(paper, summary)
         meta_parts = [author_line]
         meta_parts.append(str(dt.datetime.fromisoformat(paper.published.replace('Z', '+00:00')).year))
         meta_line = " · ".join(meta_parts)
         category_html = "".join(
-            f'<span style="display:inline-block;background:{category_style(label)[0]};color:{category_style(label)[1]};padding:4px 8px;border-radius:999px;font-size:12px;font-weight:600;margin:0 6px 6px 0;">{html.escape(label)}</span>'
+            f'<span style="display:inline-block;background:{category_style(label)[0]};color:{category_style(label)[1]};padding:3px 7px;border-radius:999px;font-size:12px;font-weight:600;margin:0 6px 6px 0;">{html.escape(label)}</span>'
             for label in category_labels
         )
         cards.append(
             f"""
-            <div style="background:#fff;border-radius:12px;padding:20px;margin-bottom:12px;box-shadow:0 1px 4px rgba(0,0,0,0.07);">
+            <div style="background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:18px;margin-bottom:12px;">
               <div style="display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;">
-                <div style="background:#1f2937;color:#fff;border-radius:8px;padding:6px 10px;font-size:13px;font-weight:700;line-height:1;">{index}</div>
+                <div style="background:#111827;color:#fff;border-radius:6px;padding:6px 10px;font-size:13px;font-weight:700;line-height:1;">{index}</div>
                 <div style="flex:1;min-width:0;">
                   <div style="font-size:18px;font-weight:700;line-height:1.35;margin-bottom:4px;"><a href="{html.escape(paper.link)}" style="color:#0066cc;text-decoration:none;">{html.escape(paper.title)}</a></div>
-                                    <div style="font-size:12px;color:#6b7280;">{html.escape(meta_line)}</div>
+                  <div style="font-size:12px;color:#6b7280;">{html.escape(meta_line)}</div>
+                  <div style="font-size:12px;color:#374151;margin-top:3px;">{html.escape(score_line)}</div>
                 </div>
               </div>
               <div style="margin-top:10px;">{category_html}</div>
-              <div style="margin-top:12px;border-left:3px solid #6366f1;background:#f8fafc;border-radius:0 8px 8px 0;padding:10px 14px;">
-                                <div><span style="font-weight:700;color:#4338ca;">What they did:</span> {ai_marker}{html.escape(summary.what_they_did)}</div>
-                                <div style="margin-top:6px;"><span style="font-weight:700;color:#4338ca;">Core idea:</span> {ai_marker}{html.escape(summary.core_idea)}</div>
-                                <div style="margin-top:6px;"><span style="font-weight:700;color:#4338ca;">Motivation:</span> {ai_marker}{html.escape(summary.motivation)}</div>
+              <div style="margin-top:12px;border-left:3px solid #6366f1;background:#f9fafb;border-radius:0 6px 6px 0;padding:10px 14px;font-size:14px;line-height:1.55;">
+                <div><span style="font-weight:700;color:#4338ca;">What they did:</span> {ai_marker}{html.escape(summary.what_they_did)}</div>
+                <div style="margin-top:6px;"><span style="font-weight:700;color:#4338ca;">Core idea:</span> {ai_marker}{html.escape(summary.core_idea)}</div>
+                <div style="margin-top:6px;"><span style="font-weight:700;color:#4338ca;">Motivation:</span> {ai_marker}{html.escape(summary.motivation)}</div>
               </div>
-                            <div style="margin-top:10px;font-size:13px;color:#6b7280;font-style:italic;">✦ Why selected: {ai_marker}{html.escape(summary.why_selected)}</div>
+              <div style="margin-top:10px;font-size:13px;color:#6b7280;font-style:italic;">Why selected: {html.escape(why_selected)}</div>
             </div>
             """
         )
@@ -839,16 +956,16 @@ def build_email_html(config: dict[str, Any], papers: list[Paper], summaries: dic
     empty_state_html = ""
     if not papers:
         empty_state_html = """
-        <div style="background:#fff;border-radius:12px;padding:22px;margin-bottom:12px;box-shadow:0 1px 4px rgba(0,0,0,0.07);border:1px solid #e5e7eb;">
+        <div style="background:#fff;border-radius:10px;padding:22px;margin-bottom:12px;border:1px solid #e5e7eb;">
           <div style="font-size:18px;font-weight:700;color:#111827;margin-bottom:6px;">No papers were selected this week.</div>
-          <div style="font-size:14px;line-height:1.6;color:#4b5563;">The digest job still ran and sent this status email. arXiv may have been temporarily slow, rate-limited, or returned no fresh matches for the current filters.</div>
+          <div style="font-size:14px;line-height:1.6;color:#4b5563;">Dry runs still render this preview, but real send mode skips email delivery when the digest has no selected papers.</div>
         </div>
         """
     body = f"""
     <html>
       <body style="margin:0;padding:0;background:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;">
         <div style="max-width:620px;margin:0 auto;padding:24px 16px;">
-          <div style="background:#1a1a2e;color:#fff;border-radius:14px 14px 0 0;padding:24px 20px;text-align:center;">
+          <div style="background:#111827;color:#fff;border-radius:12px 12px 0 0;padding:22px 20px;text-align:center;">
             <div style="font-size:28px;line-height:1;margin-bottom:8px;">📡 Weekly arXiv Digest</div>
             <div style="font-size:15px;color:#e5e7eb;margin-bottom:12px;">{html.escape(monday_label)}</div>
             <div>{topics_html}</div>
@@ -857,10 +974,9 @@ def build_email_html(config: dict[str, Any], papers: list[Paper], summaries: dic
                         {empty_state_html}
             {''.join(cards)}
           </div>
-          <div style="background:#e8e8ed;border-radius:0 0 14px 14px;padding:16px 20px;text-align:center;color:#6b7280;font-size:12px;">
+          <div style="background:#f3f4f6;border-radius:0 0 12px 12px;padding:16px 20px;text-align:center;color:#6b7280;font-size:12px;">
             Generated automatically for {html.escape(config['recipient_email'])}. This message can be recreated on demand from the local runner.
-                        <div style="margin-top:6px;">AI model: {html.escape(config.get('ai_model', 'disabled'))} · AI-generated summaries: {ai_count}/{len(papers)}</div>
-                        <div style="margin-top:4px;">Symbol legend: ◈ indicates AI-generated sentence.</div>
+            <div style="margin-top:6px;">AI model: {html.escape(config.get('ai_model', 'disabled'))} · AI-generated summaries: {ai_count}/{len(papers)} · ⟡ indicates AI-generated summary text.</div>
           </div>
         </div>
       </body>
@@ -918,6 +1034,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Generate output without sending email.")
     parser.add_argument("--output-html", type=Path, help="Write the generated HTML to a file.")
     parser.add_argument("--disable-ai", action="store_true", help="Disable AI summary generation and use fallback summaries only.")
+    parser.add_argument("--force-send", action="store_true", help="Send even if this ISO week already has a sent marker.")
     args = parser.parse_args(argv)
 
     config = load_config(args.config)
@@ -933,7 +1050,7 @@ def main(argv: list[str]) -> int:
         int(config.get("arxiv_retry_backoff_seconds", 90)),
     )
     if not candidates:
-        print("Warning: no recent arXiv candidates found; sending a status email instead.", file=sys.stderr)
+        print("Warning: no recent arXiv candidates found.", file=sys.stderr)
 
     ranked = score_papers(candidates, config["keywords"]) if candidates else []
     keyword_candidates = select_keyword_candidates(ranked, int(config.get("max_keyword_candidates", 50))) if ranked else []
@@ -956,7 +1073,20 @@ def main(argv: list[str]) -> int:
         print(html_body)
         return 0
 
+    if not selected:
+        print("No papers selected; skipping email send.")
+        return 0
+
+    if not args.force_send and digest_already_sent(config):
+        iso_year, iso_week = current_iso_week()
+        print(
+            f"Digest already sent to {config['recipient_email']} for ISO week {iso_year}-{iso_week:02d}. "
+            "Use --force-send to resend."
+        )
+        return 0
+
     send_email(config, subject, html_body)
+    write_sent_marker(config, subject, selected)
     print(f"Sent digest to {config['recipient_email']}.")
     return 0
 
